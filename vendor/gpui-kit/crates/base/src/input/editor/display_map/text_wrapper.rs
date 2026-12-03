@@ -1,6 +1,7 @@
 use super::inline_line::InputLine;
 use gpui::Half;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -100,6 +101,46 @@ fn measured_wrap_boundaries(
         start = end;
     }
     result
+}
+
+/// HERDR: the shaped widths an update measured, by text, for the next one.
+///
+/// Wrapping a line measures prefixes of each visual row with the text system,
+/// and `update` shapes them on a `WindowTextSystem` of its own, whose line cache
+/// starts empty every time: every keystroke shaped the whole logical line again
+/// (a long dictated paragraph: hundreds of CoreText lines per key). An edit
+/// leaves most rows' text as it was (before it, and after it once the rows line
+/// up again), so they are found here. Widths depend only on the text, the font
+/// and its size; `set_font` forgets them. Two generations, as gpui's frame
+/// cache: what the last update used, and what this one uses so far.
+#[derive(Default)]
+struct WidthMemo {
+    current: HashMap<String, Pixels>,
+    previous: HashMap<String, Pixels>,
+}
+
+impl WidthMemo {
+    fn width(&mut self, text: &str, measure: impl FnOnce(&str) -> Pixels) -> Pixels {
+        if let Some(&width) = self.current.get(text) {
+            return width;
+        }
+        let width = self
+            .previous
+            .remove(text)
+            .unwrap_or_else(|| measure(text));
+        self.current.insert(text.to_owned(), width);
+        width
+    }
+
+    /// The end of an update: what it measured is what the next one may reuse.
+    fn finish(&mut self) {
+        self.previous = std::mem::take(&mut self.current);
+    }
+
+    fn clear(&mut self) {
+        self.current.clear();
+        self.previous.clear();
+    }
 }
 
 /// A line with soft wrapped lines info.
@@ -228,6 +269,8 @@ pub(crate) struct TextWrapper {
     pub(crate) lines: SumTree<LineItem>,
 
     inline_metrics: Rc<[(Range<usize>, Pixels)]>,
+    /// HERDR: see [`WidthMemo`].
+    widths: WidthMemo,
     _initialized: bool,
 }
 
@@ -242,6 +285,7 @@ impl TextWrapper {
             wrapping_indent: WrappingIndent::default(),
             lines: SumTree::new(&()),
             inline_metrics: Rc::from([]),
+            widths: WidthMemo::default(),
             _initialized: false,
         }
     }
@@ -341,6 +385,7 @@ impl TextWrapper {
 
         self.font = font;
         self.font_size = font_size;
+        self.widths.clear();
         self.update_all(&self.text.clone(), cx);
     }
 
@@ -377,6 +422,7 @@ impl TextWrapper {
         let font = self.font.clone();
         let font_size = self.font_size;
         let wrapping_indent = self.wrapping_indent;
+        let mut widths = std::mem::take(&mut self.widths);
         self._update(
             changed_text,
             range,
@@ -410,21 +456,23 @@ impl TextWrapper {
                         wrap_width,
                         wrapping_indent,
                         |text| {
-                            text_system
-                                .layout_line(
-                                    text,
-                                    font_size,
-                                    &[gpui::TextRun {
-                                        len: text.len(),
-                                        font: font.clone(),
-                                        color: gpui::black(),
-                                        background_color: None,
-                                        underline: None,
-                                        strikethrough: None,
-                                    }],
-                                    None,
-                                )
-                                .width
+                            widths.width(text, |text| {
+                                text_system
+                                    .layout_line(
+                                        text,
+                                        font_size,
+                                        &[gpui::TextRun {
+                                            len: text.len(),
+                                            font: font.clone(),
+                                            color: gpui::black(),
+                                            background_color: None,
+                                            underline: None,
+                                            strikethrough: None,
+                                        }],
+                                        None,
+                                    )
+                                    .width
+                            })
                         },
                     );
                 }
@@ -436,6 +484,8 @@ impl TextWrapper {
                     .collect()
             },
         );
+        widths.finish();
+        self.widths = widths;
     }
 
     pub(crate) fn adjust_inline_metrics(&mut self, range: &Range<usize>, new_len: usize) {
@@ -1226,6 +1276,39 @@ mod tests {
             let cursor = wrapper.offset_to_display_point(value.len());
             assert_eq!(cursor.row, usize::from(value.ends_with('s')));
             previous = text;
+        }
+    }
+
+    // HERDR: an edit in a long paragraph measures again only the rows around it, and
+    // wraps it exactly as measuring everything afresh does.
+    #[test]
+    fn width_memo_measures_again_only_around_an_edit() {
+        let calls = std::cell::Cell::new(0usize);
+        let measure = |s: &str| {
+            calls.set(calls.get() + 1);
+            px(s.chars().count() as f32)
+        };
+        let ixs = |b: Vec<Boundary>| b.into_iter().map(|b| b.ix).collect::<Vec<_>>();
+        let paragraph: String = (0..400).map(|i| format!("palabra{} ", i % 7)).collect();
+        let mut memo = WidthMemo::default();
+        let mut wrap = |text: &str, memo: &mut WidthMemo| {
+            let b = measured_wrap_boundaries(text, px(60.), WrappingIndent::None, |s| {
+                memo.width(s, measure)
+            });
+            memo.finish();
+            ixs(b)
+        };
+        wrap(&paragraph, &mut memo);
+        let all = calls.replace(0);
+        for (at, edit) in [(paragraph.len() / 2, "x"), (paragraph.len(), "y"), (3, "zz ")] {
+            let mut edited = paragraph.clone();
+            edited.insert_str(at, edit);
+            wrap(&paragraph, &mut memo); // back to the paragraph as it was
+            calls.set(0);
+            let got = wrap(&edited, &mut memo);
+            let again = calls.get();
+            assert_eq!(got, ixs(measured_wrap_boundaries(&edited, px(60.), WrappingIndent::None, measure)));
+            assert!(again * 5 < all, "{again} of {all} measured again for an edit at {at}");
         }
     }
 
