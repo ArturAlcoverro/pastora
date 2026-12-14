@@ -1277,3 +1277,31 @@ float4 fill_color(Background background,
 
   return color;
 }
+
+// HERDR: a clear rect (gpui's `ClearRect`) leaves its pixels fully transparent: its pipeline
+// writes without blending, so a native view below the window's drawing shows through.
+struct ClearRectVertexOutput {
+  float4 position [[position]];
+  float clip_distance [[clip_distance]][4];
+};
+
+vertex ClearRectVertexOutput clear_rect_vertex(
+    uint unit_vertex_id [[vertex_id]], uint clear_id [[instance_id]],
+    constant float2 *unit_vertices [[buffer(SurfaceInputIndex_Vertices)]],
+    constant SurfaceBounds *clears [[buffer(SurfaceInputIndex_Surfaces)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(SurfaceInputIndex_ViewportSize)]]) {
+  float2 unit_vertex = unit_vertices[unit_vertex_id];
+  SurfaceBounds clear = clears[clear_id];
+  float4 device_position =
+      to_device_position(unit_vertex, clear.bounds, viewport_size);
+  float4 clip_distance = distance_from_clip_rect(unit_vertex, clear.bounds,
+                                                 clear.content_mask.bounds);
+  return ClearRectVertexOutput{
+      device_position,
+      {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
+}
+
+fragment float4 clear_rect_fragment(float4 position [[position]]) {
+  return float4(0., 0., 0., 0.);
+}

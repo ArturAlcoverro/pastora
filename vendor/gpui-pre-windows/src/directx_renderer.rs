@@ -388,6 +388,8 @@ impl DirectXRenderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                // HERDR: no native views below the window's drawing here.
+                PrimitiveBatch::ClearRects(_) => Ok(()),
             }
             .with_context(|| {
                 format!(

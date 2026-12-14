@@ -50,6 +50,8 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    /// HERDR: see [`ClearRect`].
+    pub clear_rects: Vec<ClearRect>,
 }
 
 #[expect(missing_docs)]
@@ -66,6 +68,7 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.clear_rects.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -133,6 +136,10 @@ impl Scene {
                 surface.order = order;
                 self.surfaces.push(surface.clone());
             }
+            Primitive::ClearRect(clear) => {
+                clear.order = order;
+                self.clear_rects.push(*clear);
+            }
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
@@ -160,6 +167,7 @@ impl Scene {
         self.polychrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.clear_rects.sort_by_key(|clear| clear.order);
     }
 
     #[cfg_attr(
@@ -187,6 +195,8 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            clear_rects_start: 0,
+            clear_rects_iter: self.clear_rects.iter().peekable(),
         }
     }
 }
@@ -209,6 +219,7 @@ pub(crate) enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    ClearRect,
 }
 
 pub(crate) enum PaintOperation {
@@ -228,6 +239,7 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    ClearRect(ClearRect),
 }
 
 #[expect(missing_docs)]
@@ -242,6 +254,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::ClearRect(clear) => &clear.bounds,
         }
     }
 
@@ -255,6 +268,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::ClearRect(clear) => &clear.content_mask,
         }
     }
 }
@@ -283,6 +297,8 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    clear_rects_start: usize,
+    clear_rects_iter: Peekable<slice::Iter<'a, ClearRect>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -315,6 +331,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            (
+                self.clear_rects_iter.peek().map(|c| c.order),
+                PrimitiveKind::ClearRect,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -461,6 +481,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
+            PrimitiveKind::ClearRect => {
+                let clears_start = self.clear_rects_start;
+                let mut clears_end = clears_start + 1;
+                self.clear_rects_iter.next();
+                while self
+                    .clear_rects_iter
+                    .next_if(|clear| (clear.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    clears_end += 1;
+                }
+                self.clear_rects_start = clears_end;
+                Some(PrimitiveBatch::ClearRects(clears_start..clears_end))
+            }
         }
     }
 }
@@ -493,6 +527,8 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
     },
     Surfaces(Range<usize>),
+    /// HERDR: see [`ClearRect`].
+    ClearRects(Range<usize>),
 }
 
 impl PrimitiveBatch {
@@ -525,6 +561,7 @@ impl PrimitiveBatch {
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+            Self::ClearRects(range) => format!("clear rects ({})", range.len()),
         }
     }
 }
@@ -776,6 +813,23 @@ pub struct PaintSurface {
 impl From<PaintSurface> for Primitive {
     fn from(surface: PaintSurface) -> Self {
         Primitive::Surface(surface)
+    }
+}
+
+/// HERDR: a rectangle left fully transparent, whatever was drawn there before it, so a native
+/// view placed below the window's drawing shows through; what is drawn after it covers it as
+/// usual. The window's layer stops being opaque while a frame has one.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(missing_docs)]
+pub struct ClearRect {
+    pub order: DrawOrder,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+}
+
+impl From<ClearRect> for Primitive {
+    fn from(clear: ClearRect) -> Self {
+        Primitive::ClearRect(clear)
     }
 }
 

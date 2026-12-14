@@ -5184,6 +5184,24 @@ impl Window {
         });
     }
 
+    /// HERDR: leave `bounds` (within the content mask) fully transparent in the next frame,
+    /// whatever was painted there before, so a native view below the window's drawing shows
+    /// through. Whatever is painted over it later covers it as usual. Only the Metal renderer
+    /// clears; the others ignore it.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_clear(&mut self, bounds: Bounds<Pixels>) {
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(crate::ClearRect {
+            order: 0,
+            bounds,
+            content_mask,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {
@@ -5332,6 +5350,24 @@ impl Window {
         };
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
+    }
+
+    /// HERDR: what the frame being drawn puts above the hitbox `id`, inside `bounds`: the parts
+    /// of later hitboxes that block the mouse (overlays, menus, dialogs, toasts), each cut to its
+    /// content mask. `None` when `id` isn't in that frame: its element wasn't drawn, nor reused
+    /// with a cached view. For native views over the window (a web page), which GPUI can't draw
+    /// over; call it once the frame's elements have all been prepainted.
+    pub fn occluders_above(&self, id: HitboxId, bounds: Bounds<Pixels>) -> Option<Vec<Bounds<Pixels>>> {
+        let hitboxes = &self.next_frame.hitboxes;
+        let at = hitboxes.iter().position(|hitbox| hitbox.id == id)?;
+        Some(
+            hitboxes[at + 1..]
+                .iter()
+                .filter(|hitbox| hitbox.behavior != HitboxBehavior::Normal)
+                .map(|hitbox| hitbox.bounds.intersect(&hitbox.content_mask.bounds).intersect(&bounds))
+                .filter(|cut| !cut.is_empty())
+                .collect(),
+        )
     }
 
     /// Set a hitbox which will act as a control area of the platform window.

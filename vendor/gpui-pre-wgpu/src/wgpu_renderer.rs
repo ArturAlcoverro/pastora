@@ -1790,6 +1790,8 @@ impl WgpuRendererCore {
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
                     PrimitiveBatch::Surfaces(_surfaces) => {}
+                    // HERDR: no native views below the window's drawing here.
+                    PrimitiveBatch::ClearRects(_) => {}
                 }
             }
         }
