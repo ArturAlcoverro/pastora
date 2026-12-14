@@ -64,6 +64,8 @@ pub(crate) mod capability;
 mod component;
 mod component_registry;
 mod input_tokens;
+// HERDR: the editor's language server client.
+mod lsp;
 // HERDR: syntax highlighting shipped with script editors.
 mod syntax;
 pub use input_tokens::{

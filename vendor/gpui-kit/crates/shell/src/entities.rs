@@ -94,6 +94,8 @@ enum Record {
         font_size: Option<f32>,
         application: Option<Rc<ApplicationGeneration>>,
         subscriptions: Vec<Subscription>,
+        /// HERDR: the language server's document and overlay, when the script asked for one.
+        lsp: Option<crate::lsp::LspAttachment>,
     },
     /// A calendar's month, view and selected date.
     ///
@@ -200,6 +202,16 @@ pub(crate) struct EditorOptions {
     pub syntax: HashMap<String, String>,
     pub font_family: Option<String>,
     pub font_size: Option<f32>,
+    /// HERDR: a language server for this file, if its language has one.
+    pub lsp: Option<EditorLspOptions>,
+}
+
+/// HERDR: what an editor tells its language server.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EditorLspOptions {
+    /// The file's absolute path.
+    pub file: String,
 }
 
 impl Default for EditorOptions {
@@ -216,6 +228,7 @@ impl Default for EditorOptions {
             syntax: HashMap::new(),
             font_family: None,
             font_size: None,
+            lsp: None,
         }
     }
 }
@@ -475,6 +488,8 @@ impl EntityStore {
         cx: &mut App,
     ) -> Result<EntityHandle, EntityLimitError> {
         self.ensure_capacity()?;
+        let language = options.language.clone();
+        let diagnostic_colors = style.diagnostics;
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(options.language)
@@ -495,12 +510,16 @@ impl EntityStore {
             state
         });
         state.update(cx, |state, cx| state.set_value(options.value, window, cx));
+        let lsp = options
+            .lsp
+            .and_then(|lsp| crate::lsp::attach(&state, &lsp.file, &language, diagnostic_colors, cx));
         self.push(Record::Editor {
             state,
             font_family: options.font_family,
             font_size: options.font_size,
             application,
             subscriptions: Vec::new(),
+            lsp,
         })
     }
 
@@ -508,6 +527,14 @@ impl EntityStore {
     pub fn editor(&self, handle: EntityHandle) -> Option<Entity<EditorState>> {
         match self.record(handle) {
             Some(Record::Editor { state, .. }) => Some(state.clone()),
+            _ => None,
+        }
+    }
+
+    // HERDR: what draws the editor's completion menu and popovers, when it has a language server.
+    pub(crate) fn editor_overlay(&self, handle: EntityHandle) -> Option<Entity<crate::lsp::EditorOverlay>> {
+        match self.record(handle) {
+            Some(Record::Editor { lsp: Some(lsp), .. }) => Some(lsp.overlay.clone()),
             _ => None,
         }
     }
@@ -1326,6 +1353,8 @@ pub enum InputEventName {
     Blur,
     /// A paste with no text on the clipboard (an image): the script reads it.
     PasteOther,
+    /// HERDR: a definition in another file, for the script to open.
+    Open,
 }
 
 impl InputEventName {
@@ -1336,11 +1365,12 @@ impl InputEventName {
             "focus" => Some(Self::Focus),
             "blur" => Some(Self::Blur),
             "paste_other" => Some(Self::PasteOther),
+            "open" => Some(Self::Open),
             _ => None,
         }
     }
 
-    pub const NAMES: &'static [&'static str] = &["change", "submit", "focus", "blur", "paste_other"];
+    pub const NAMES: &'static [&'static str] = &["change", "submit", "focus", "blur", "paste_other", "open"];
 
     fn matches(self, event: &InputEvent) -> bool {
         matches!(
@@ -1350,6 +1380,7 @@ impl InputEventName {
                 | (Self::Focus, InputEvent::Focus)
                 | (Self::Blur, InputEvent::Blur)
                 | (Self::PasteOther, InputEvent::PasteWithoutText)
+                | (Self::Open, InputEvent::OpenDocument { .. })
         )
     }
 }

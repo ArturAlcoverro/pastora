@@ -26,16 +26,33 @@ use super::{
     mode::LayoutMode,
 };
 
-fn diagnostic_highlight_style(
-    severity: crate::input::DiagnosticSeverity,
-    colors: crate::input::DiagnosticColors,
-) -> HighlightStyle {
-    let color = match severity {
+fn diagnostic_color(severity: crate::input::DiagnosticSeverity, colors: crate::input::DiagnosticColors) -> Hsla {
+    match severity {
         crate::input::DiagnosticSeverity::Error => colors.error,
         crate::input::DiagnosticSeverity::Warning => colors.warning,
         crate::input::DiagnosticSeverity::Info => colors.info,
         crate::input::DiagnosticSeverity::Hint => colors.hint,
-    };
+    }
+}
+
+/// HERDR: how grave a diagnostic is, the gravest lowest.
+fn diagnostic_rank(severity: crate::input::DiagnosticSeverity) -> u8 {
+    match severity {
+        crate::input::DiagnosticSeverity::Error => 0,
+        crate::input::DiagnosticSeverity::Warning => 1,
+        crate::input::DiagnosticSeverity::Info => 2,
+        crate::input::DiagnosticSeverity::Hint => 3,
+    }
+}
+
+/// HERDR: how strongly a line with a diagnostic is tinted in its color.
+const DIAGNOSTIC_LINE_OPACITY: f32 = 0.12;
+
+fn diagnostic_highlight_style(
+    severity: crate::input::DiagnosticSeverity,
+    colors: crate::input::DiagnosticColors,
+) -> HighlightStyle {
+    let color = diagnostic_color(severity, colors);
     HighlightStyle {
         underline: Some(UnderlineStyle {
             color: Some(color),
@@ -2222,8 +2239,18 @@ impl<M: InputModeKind> TextElement<M> {
             flush_range(start_line, line, false, &mut styles);
         }
 
-        let diagnostic_styles: Vec<_> = diagnostics
-            .range(visible_byte_range.clone())
+        // HERDR: where diagnostics overlap, only the gravest is underlined, so an error isn't
+        // drawn in the color of a warning on the same word.
+        let visible_diagnostics: Vec<_> = diagnostics.range(visible_byte_range.clone()).collect();
+        let diagnostic_styles: Vec<_> = visible_diagnostics
+            .iter()
+            .filter(|entry| {
+                !visible_diagnostics.iter().any(|other| {
+                    diagnostic_rank(other.severity) < diagnostic_rank(entry.severity)
+                        && other.range.start < entry.range.end.max(entry.range.start + 1)
+                        && entry.range.start < other.range.end.max(other.range.start + 1)
+                })
+            })
             .map(|entry| {
                 (
                     entry.range.clone(),
@@ -3082,18 +3109,52 @@ impl<M: InputModeKind> Element for TextElement<M> {
             px(0.)
         };
 
+        // HERDR: a line with a diagnostic is tinted in its gravest one's color, as VS Code's
+        // Error Lens extension does; hints, which VS Code only fades, leave it alone.
+        let diagnostic_lines: Vec<Option<Hsla>> = {
+            let state = self.state.read(cx);
+            match state.diagnostics().filter(|diagnostics| !diagnostics.is_empty()) {
+                None => vec![],
+                Some(diagnostics) => prepaint
+                    .last_layout
+                    .visible_buffer_lines
+                    .iter()
+                    .map(|&row| {
+                        let text = state.text();
+                        let line = text.line_start_offset(row)..text.line_end_offset(row);
+                        diagnostics
+                            .range(line)
+                            .map(|entry| entry.severity)
+                            .filter(|severity| *severity != crate::input::DiagnosticSeverity::Hint)
+                            .min_by_key(|severity| diagnostic_rank(*severity))
+                            .map(|severity| diagnostic_color(severity, editor_style.diagnostics).opacity(DIAGNOSTIC_LINE_OPACITY))
+                    })
+                    .collect(),
+            }
+        };
+
         // Paint glyph backgrounds
         //
         // gpui's `paint` only draws glyphs, underlines, and strikethroughs, so decoration
         // backgrounds need their own pass. It runs ahead of the indent guides, selections,
         // and text so a highlighted range sits under them instead of covering them.
         let mut offset_y = invisible_top_padding;
-        for (line, &buffer_line) in prepaint
+        for (index, (line, &buffer_line)) in prepaint
             .last_layout
             .lines
             .iter()
             .zip(prepaint.last_layout.visible_buffer_lines.iter())
+            .enumerate()
         {
+            if let Some(Some(color)) = diagnostic_lines.get(index) {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(input_bounds.origin.x, origin.y + offset_y),
+                        size(bounds.size.width, line.size(line_height).height),
+                    ),
+                    *color,
+                ));
+            }
             let p = point(
                 origin.x + prepaint.last_layout.line_number_width + scroll_offset,
                 origin.y + offset_y,

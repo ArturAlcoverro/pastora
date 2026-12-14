@@ -131,6 +131,9 @@ pub enum InputEvent {
     Blur,
     /// A paste found no text on the clipboard (an image, say): the owner may read it.
     PasteWithoutText,
+    /// HERDR: a definition is in another file: the owner may open it. `line` and
+    /// `character` count from 0, the character in UTF-16 code units.
+    OpenDocument { path: String, line: u32, character: u32 },
 }
 
 pub(super) const CONTEXT: &str = "Input";

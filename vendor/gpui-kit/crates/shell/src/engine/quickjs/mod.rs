@@ -4053,6 +4053,12 @@ impl ShellRuntime {
                     payload.set("secondary", *secondary)?;
                     payload.set("shift", *shift)?;
                 }
+                // HERDR: where to open, as a script counts it (a line and a UTF-16 column, from 0).
+                InputEvent::OpenDocument { path, line, character } => {
+                    payload.set("file", path.as_str())?;
+                    payload.set("line", *line)?;
+                    payload.set("character", *character)?;
+                }
                 InputEvent::Change | InputEvent::Focus | InputEvent::Blur | InputEvent::PasteWithoutText => {}
             }
             handler.call::<_, ()>((

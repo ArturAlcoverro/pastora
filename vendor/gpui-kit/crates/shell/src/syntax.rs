@@ -5,14 +5,15 @@ use gpui::{Context, HighlightStyle, SharedString, Window};
 use gpui_base::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter, Rope,
 };
-use syntect::{
-    parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet},
-    util::LinesWithEndings,
-};
+use syntect::parsing::{Scope, SyntaxReference, SyntaxSet};
 
-/// Loading the default syntax definitions deserializes a few megabytes, so share
-/// one set across every highlighter instance.
-static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+mod lines;
+use lines::ParsedLines;
+
+/// Loading the syntax definitions deserializes a few megabytes, so share one set
+/// across every highlighter instance. HERDR: bat's set through two-face rather
+/// than syntect's defaults, which have no TypeScript, TSX, TOML, Svelte or Vue.
+static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
 /// A small, WASM-compatible example adapter for Base's parser-independent
 /// highlighting API. Syntect identifies scopes; the application-owned resolver
@@ -20,6 +21,8 @@ static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_
 pub(crate) struct SyntectHighlighter {
     language: SharedString,
     syntax: &'static SyntaxReference,
+    /// HERDR: the text parsed line by line, so an edit parses again only what it changes.
+    parsed: ParsedLines,
     /// Non-overlapping highlights, ordered by start offset.
     highlights: Vec<(Range<usize>, &'static str)>,
     fold_ranges: Vec<FoldRange>,
@@ -35,46 +38,20 @@ impl SyntectHighlighter {
         Some(Self {
             language: language.to_owned().into(),
             syntax,
+            parsed: ParsedLines::new(syntax),
             highlights: Vec::new(),
             fold_ranges: Vec::new(),
             semantic_names: HashMap::new(),
         })
     }
 
-    fn push_highlight(&mut self, range: Range<usize>, scopes: &ScopeStack) {
-        if range.is_empty() {
-            return;
-        }
-
-        let name = scopes.scopes.iter().rev().find_map(|scope| {
-            *self
-                .semantic_names
-                .entry(*scope)
-                .or_insert_with(|| semantic_name(*scope, self.syntax.name == "Markdown"))
-        });
-        if let Some(name) = name {
-            self.highlights.push((range, name));
-        }
-    }
-
-    fn reparse(&mut self, text: &str) {
-        let mut parser = ParseState::new(self.syntax);
-        let mut scopes = ScopeStack::new();
-        let mut offset = 0;
-        self.highlights.clear();
-
-        for line in LinesWithEndings::from(text) {
-            if let Ok(operations) = parser.parse_line(line, &SYNTAX_SET) {
-                let mut cursor = 0;
-                for (index, operation) in operations {
-                    self.push_highlight(offset + cursor..offset + index, &scopes);
-                    let _ = scopes.apply(&operation);
-                    cursor = index;
-                }
-                self.push_highlight(offset + cursor..offset + line.len(), &scopes);
-            }
-            offset += line.len();
-        }
+    /// Parses `text` again from the first line it changed (see `lines`).
+    fn reparse(&mut self, text: String) {
+        let markdown = self.syntax.name == "Markdown";
+        let names = &mut self.semantic_names;
+        let mut name = |scope: Scope| *names.entry(scope).or_insert_with(|| semantic_name(scope, markdown));
+        self.parsed.update(text, &SYNTAX_SET, &mut name);
+        self.highlights = self.parsed.highlights();
     }
 }
 
@@ -97,15 +74,27 @@ impl InputHighlighter for SyntectHighlighter {
         _window: &mut Window,
         _cx: &mut Context<EditorState>,
     ) {
-        // `syntect` has no incremental mode, so the whole document is reparsed.
-        // Read the rope once and reuse that string for folding too.
-        let text = text.to_string();
-        self.reparse(&text);
+        // HERDR: `syntect` has no incremental mode of its own; `reparse` parses again
+        // only the lines the edit changed. Read the rope once and fold that string too.
+        self.reparse(text.to_string());
         self.fold_ranges = if folding {
-            brace_fold_ranges(&text)
+            brace_fold_ranges(self.parsed.text())
         } else {
             Vec::new()
         };
+    }
+
+    /// HERDR: several cursors' edits parse once, as the text stands after the last.
+    fn update_batch(
+        &mut self,
+        edits: &[(InputEdit, Rope)],
+        folding: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        if let Some((edit, text)) = edits.last() {
+            self.update(Some(*edit), text, folding, window, cx);
+        }
     }
 
     fn styles(
@@ -167,27 +156,74 @@ fn semantic_name(scope: Scope, markdown: bool) -> Option<&'static str> {
     if markdown && let Some(name) = markup_name(&scope) {
         return Some(name);
     }
-    let name = if scope.starts_with("comment") {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| scope.starts_with(prefix));
+    // HERDR: the dotted names (`type.builtin`, `variable.member`...) tell apart what
+    // VS Code's themes color apart; a mod that doesn't name one gets its root's color.
+    let name = if starts(&["comment", "punctuation.definition.comment"]) {
+        // With the marks that open and close it, as VS Code colors them.
         "comment"
     } else if scope.starts_with("constant.character.escape") {
         "string.escape"
-    } else if scope.starts_with("string") {
+    } else if starts(&["string", "punctuation.definition.string"]) {
         "string"
     } else if scope.starts_with("constant.numeric") {
         "number"
     } else if scope.starts_with("constant.language.boolean") {
         "boolean"
+    } else if starts(&["keyword.operator.new", "keyword.operator.expression"]) {
+        // `new`, `instanceof`, `typeof`, `in`...: words, colored as keywords.
+        "keyword"
     } else if scope.starts_with("keyword.operator") {
         "operator"
+    } else if scope.starts_with("keyword.control.default") {
+        // `export default`, which VS Code's One Dark colors apart.
+        "keyword.default"
     } else if scope.starts_with("keyword") || scope.starts_with("storage") {
         "keyword"
-    } else if scope.starts_with("entity.name.function") || scope.starts_with("support.function") {
+    } else if starts(&["entity.name.function", "support.function"]) {
         "function"
-    } else if scope.starts_with("entity.name.type")
-        || scope.starts_with("entity.name.class")
-        || scope.starts_with("support.type")
-    {
+    } else if scope.starts_with("support.class.component") {
+        // A JSX component, `<Button>`: a tag that names a type.
+        "type.component"
+    } else if scope.starts_with("entity.name.tag") {
+        // HTML's and JSX's tags, and YAML's keys.
+        "tag"
+    } else if scope.starts_with("entity.other.attribute-name") {
+        // HTML's and JSX's attributes, and CSS's class and id selectors.
+        "attribute"
+    } else if scope.starts_with("support.type.primitive") {
+        // TypeScript's `string`, `number`, `any`...
+        "type.builtin"
+    } else if scope.starts_with("support.type.builtin") && (scope.ends_with(".ts") || scope.ends_with(".tsx")) {
+        // TypeScript's `null` and `undefined` as types, colored as the values.
+        "constant"
+    } else if starts(&[
+        "variable.other.property",
+        "variable.object.property",
+        "variable.other.object.property",
+        "variable.other.member",
+        "support.variable.property",
+        "meta.object-literal.key",
+        "support.type.property-name",
+    ]) {
+        // A member, `a.b` or `{ b: 1 }`, and JSON's and CSS's keys.
+        "variable.member"
+    } else if starts(&["entity.name.type", "entity.name.class", "entity.other.inherited-class", "support.type", "support.class"]) {
         "type"
+    } else if scope.starts_with("variable.other.object") {
+        // What a member is read from: `a` in `a.b`.
+        "variable.object"
+    } else if scope.starts_with("variable.other.readwrite.alias") {
+        // A name an import brings.
+        "variable.import"
+    } else if scope.starts_with("variable.language") {
+        // `this`, `self`.
+        "variable.special"
+    } else if scope.starts_with("variable.other.enummember") {
+        "constant"
+    } else if scope.starts_with("variable.other.constant") {
+        // A name `const` declares, where it's declared.
+        "variable.constant"
     } else if scope.starts_with("variable") {
         "variable"
     } else if scope.starts_with("constant") {
@@ -280,20 +316,55 @@ fn brace_fold_ranges(text: &str) -> Vec<FoldRange> {
     ranges
 }
 
+/// HERDR: a mod's style for one semantic name: a color, and italic or bold
+/// when the value says so after it (`"#5c6370 italic"`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SyntaxStyle {
+    pub color: gpui::Hsla,
+    pub italic: bool,
+    pub bold: bool,
+}
+
+impl From<gpui::Hsla> for SyntaxStyle {
+    fn from(color: gpui::Hsla) -> Self {
+        Self { color, italic: false, bold: false }
+    }
+}
+
+impl SyntaxStyle {
+    /// A color, then `italic` or `bold` if wanted, in any order after it.
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+        let mut words = value.split_whitespace();
+        let color = words.next().ok_or_else(|| format!("no color in syntax style {value:?}"))?;
+        let color = crate::value::Bridged::Str(color.to_owned()).as_color().map_err(|error| error.to_string())?;
+        let mut style = Self::from(color);
+        for word in words {
+            match word {
+                "italic" => style.italic = true,
+                "bold" => style.bold = true,
+                _ => return Err(format!("unknown syntax style {word:?} in {value:?}: italic or bold")),
+            }
+        }
+        Ok(style)
+    }
+}
+
 /// HERDR: semantic overrides fall back to readable, dark-editor defaults.
 #[derive(Default)]
-pub(crate) struct SyntaxStyles(pub std::collections::HashMap<String, gpui::Hsla>);
+pub(crate) struct SyntaxStyles(pub std::collections::HashMap<String, SyntaxStyle>);
 
 impl HighlightStyleResolver for SyntaxStyles {
     fn style(&self, name: &str) -> Option<HighlightStyle> {
         let root = name.split('.').next()?;
         let fallback = markup_fallback(root);
-        let color = self
+        let style = self
             .0
             .get(name)
             .or_else(|| self.0.get(root))
             .or_else(|| fallback.and_then(|fallback| self.0.get(fallback)))
-            .copied()
+            .copied();
+        let color = style
+            .map(|style| style.color)
             .or_else(|| {
                 let rgb = match fallback.unwrap_or(root) {
                     "comment" => 0x7f848e,
@@ -309,8 +380,10 @@ impl HighlightStyleResolver for SyntaxStyles {
                 };
                 Some(gpui::rgb(rgb).into())
             });
-        let font_weight = matches!(root, "heading" | "strong").then_some(gpui::FontWeight::BOLD);
-        let font_style = (root == "emphasis").then_some(gpui::FontStyle::Italic);
+        let bold = style.is_some_and(|style| style.bold);
+        let italic = style.is_some_and(|style| style.italic);
+        let font_weight = (bold || matches!(root, "heading" | "strong")).then_some(gpui::FontWeight::BOLD);
+        let font_style = (italic || root == "emphasis").then_some(gpui::FontStyle::Italic);
         (color.is_some() || font_weight.is_some() || font_style.is_some()).then(|| HighlightStyle {
             color,
             font_weight,
@@ -338,7 +411,7 @@ mod tests {
     #[test]
     fn semantic_overrides_and_nested_names_resolve() {
         let color = gpui::rgb(0xc678dd).into();
-        let styles = SyntaxStyles(HashMap::from([("string".into(), color)]));
+        let styles = SyntaxStyles(HashMap::from([("string".into(), color.into())]));
         assert_eq!(styles.style("string.escape").unwrap().color, Some(color));
         assert!(styles.style("keyword").is_some());
         assert!(find_syntax("rust").is_some());
@@ -348,7 +421,7 @@ mod tests {
 
     fn highlight_names<'a>(language: &str, text: &'a str) -> Vec<(&'a str, &'static str)> {
         let mut highlighter = SyntectHighlighter::new(language).unwrap();
-        highlighter.reparse(text);
+        highlighter.reparse(text.to_owned());
         highlighter
             .highlights
             .into_iter()
@@ -392,11 +465,39 @@ mod tests {
         );
     }
 
+    /// HERDR: two-face's definitions, for languages syntect's defaults lack.
+    #[test]
+    fn typescript_and_tsx_have_their_own_syntax() {
+        for language in ["ts", "tsx", "typescript", "toml", "svelte", "vue", "dockerfile"] {
+            assert!(find_syntax(language).is_some(), "{language}");
+        }
+
+        // Types and JSX don't throw the lines after them off.
+        let text = "interface Props { label: string }\n\
+            export function Button<T>({ label }: Props): JSX.Element {\n  \
+            return <div className=\"x\">{label}</div>;\n}\n\
+            const count: number = 1;\n";
+        let names = highlight_names("tsx", text);
+        for expected in [
+            ("interface", "keyword"),
+            ("Props", "type"),
+            ("Button", "function"),
+            ("return", "keyword"),
+            ("x", "string"),
+            ("\"", "string"),
+            ("const", "keyword"),
+            ("number", "type.builtin"),
+            ("1", "number"),
+        ] {
+            assert!(names.contains(&expected), "{expected:?} not in {names:?}");
+        }
+    }
+
     #[test]
     fn markdown_names_follow_code_colors_and_set_weight() {
         let keyword = gpui::rgb(0x112233).into();
         let heading = gpui::rgb(0x445566).into();
-        let styles = SyntaxStyles(HashMap::from([("keyword".into(), keyword)]));
+        let styles = SyntaxStyles(HashMap::from([("keyword".into(), keyword.into())]));
         let style = styles.style("heading").unwrap();
         assert_eq!(style.color, Some(keyword));
         assert_eq!(style.font_weight, Some(gpui::FontWeight::BOLD));
@@ -407,9 +508,45 @@ mod tests {
         assert!(styles.style("code").unwrap().color.is_some());
 
         let styles = SyntaxStyles(HashMap::from([
-            ("keyword".into(), keyword),
-            ("heading".into(), heading),
+            ("keyword".into(), keyword.into()),
+            ("heading".into(), heading.into()),
         ]));
         assert_eq!(styles.style("heading").unwrap().color, Some(heading));
+    }
+
+    #[test]
+    fn a_style_after_the_color_and_dotted_names_fall_back_to_their_root() {
+        let comment = SyntaxStyle::parse("#5c6370 italic").unwrap();
+        assert!(comment.italic && !comment.bold);
+        assert!(SyntaxStyle::parse("#5c6370 bold italic").unwrap().bold);
+        assert!(SyntaxStyle::parse("#5c6370 underline").is_err());
+        assert!(SyntaxStyle::parse("").is_err());
+        let variable = gpui::rgb(0xabb2bf).into();
+        let styles = SyntaxStyles(HashMap::from([("comment".into(), comment), ("variable".into(), variable.into())]));
+        assert_eq!(styles.style("comment").unwrap().font_style, Some(gpui::FontStyle::Italic));
+        assert_eq!(styles.style("variable.member").unwrap().color, Some(variable));
+        assert_eq!(styles.style("variable.member").unwrap().font_style, None);
+    }
+
+    #[test]
+    fn tsx_names_what_vs_code_colors_apart() {
+        let text = "import { Text } from 'x';\ntype P = { label: string; n: number | null };\nconst e = <Button size={a.b} {...rest}><div className=\"x\">{this.c}</div></Button>;\n";
+        let names = highlight_names("tsx", text);
+        for expected in [
+            ("Text", "variable.import"),
+            ("label", "variable.member"),
+            ("string", "type.builtin"),
+            ("null", "constant"),
+            ("Button", "type.component"),
+            ("div", "tag"),
+            ("size", "attribute"),
+            ("className", "attribute"),
+            ("a", "variable.object"),
+            ("b", "variable.member"),
+            ("this", "variable.special"),
+            ("e", "variable.constant"),
+        ] {
+            assert!(names.contains(&expected), "{expected:?} not in {names:?}");
+        }
     }
 }

@@ -1879,15 +1879,22 @@ where
     // captures it only when something asked.
     if behavior.wants_pointer_geometry() {
         let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
-        let writer = Rc::clone(&bounds);
-        element = element.on_prepaint(move |value, _, _| writer.set(Some(value)));
+        // PASTORA: the part of the box that shows, as its hitbox has it. A box a scroll area cuts short (the
+        // last card at a list's edge) has the rest of it over what lies beyond, so an exit there looked stale
+        // to should_dispatch_hover and was dropped, for good: the element was left hovered.
+        let visible = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+        let (writer, visible_writer) = (Rc::clone(&bounds), Rc::clone(&visible));
+        element = element.on_prepaint(move |value, window, _| {
+            writer.set(Some(value));
+            visible_writer.set(Some(value.intersect(&window.content_mask().bounds)));
+        });
 
         // HERDR: controls need the same hover callbacks as plain layout elements.
         if let Some(callback) = behavior.on_hover {
             let runtime = Rc::downgrade(runtime);
-            let bounds = Rc::clone(&bounds);
+            let visible = Rc::clone(&visible);
             element = element.on_hover(move |hovered, window, cx| {
-                if !should_dispatch_hover(*hovered, bounds.get(), window.mouse_position()) {
+                if !should_dispatch_hover(*hovered, visible.get(), window.mouse_position()) {
                     return;
                 }
                 if let Some(runtime) = runtime.upgrade() {

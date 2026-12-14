@@ -3175,6 +3175,10 @@ const BASE: &str = r#"  /** A row. */
   export interface InputEvent {
     readonly secondary?: boolean;
     readonly shift?: boolean;
+    /** HERDR: an editor's `open`: the file, and the line and UTF-16 column from 0. */
+    readonly file?: string;
+    readonly line?: number;
+    readonly character?: number;
   }
 
   /** The OTP event payload is currently empty; read the value from the state. */
@@ -3311,7 +3315,9 @@ const BASE: &str = r#"  /** A row. */
     set_selected_range(range: InputRange): void;
     /** Replaces the selection with `text`, as typing would (one undo step). */
     replace(text: string): void;
-    on(event: "change" | "submit" | "focus" | "blur" | "paste_other", handler: (event: InputEvent, cx: Context) => void): boolean;
+    /** HERDR: `open` asks to open a definition in another file (`file`, `line`, `character`);
+     * a definition in this one moves the caret by itself. */
+    on(event: "change" | "submit" | "focus" | "blur" | "paste_other" | "open", handler: (event: InputEvent, cx: Context) => void): boolean;
     /** Changes the indent once the file's style is known. `hard_tabs` defaults to false. */
     set_tab_size(tab_size: number, hard_tabs?: boolean): void;
     /** Moves the keyboard onto the editor. */
@@ -3332,6 +3338,12 @@ const BASE: &str = r#"  /** A row. */
       value?: string;
       /** HERDR: concrete code font; defaults to the shell theme's mono font. */
       font_family?: string;
+      /** HERDR: a language server for `file` (an absolute path), if its language has one:
+       * TypeScript and JavaScript, through `vtsls` on the PATH. Completion as you type and
+       * on ctrl-space, hover, cmd-click to a definition (`open` for another file's) and
+       * diagnostics underlined (colors: `diagnostic.error`, `.warning`, `.info`, `.hint` in `syntax`).
+       * Without the server, the editor works as without the option. */
+      lsp?: { file: string };
       /** Font size in pixels; defaults to the theme's mono_md size. */
       font_size?: number;
       /** Defaults to true. */
@@ -3348,13 +3360,21 @@ const BASE: &str = r#"  /** A row. */
       /** Tab inserts a `\t` instead of spaces. Defaults to false. */
       hard_tabs?: boolean;
       /** Semantic colors: keyword, string, comment, function, type, number,
-       * constant, variable, operator, punctuation, boolean, string.escape.
+       * constant, variable, operator, punctuation, boolean, string.escape,
+       * and tag and attribute (HTML, JSX). Finer names fall back to the one
+       * before their dot when unset: type.component (a JSX component),
+       * type.builtin (`string`, `number`), variable.member (`b` in `a.b`, an
+       * object's keys), variable.object (`a` in `a.b`), variable.import and
+       * variable.special (`this`, `self`), variable.constant (a name where
+       * `const` declares it) and keyword.default (`export default`).
        * Markdown ("markdown" or "md") adds heading, strong, emphasis, code,
        * quote, list and link. Unset heading, strong and list use keyword's color,
        * code uses string, quote uses comment, and link URLs use function.
        * Headings and strong text are bold. Emphasis is italic and inherits
        * the editor foreground unless given its own color.
-       * Values are concrete hex colors. Built-in syntax colors use a dark palette.
+       * `text` colors what has no category (unset, the theme's foreground).
+       * Values are concrete hex colors, optionally followed by `italic` and/or
+       * `bold` (`#5c6370 italic`). Built-in syntax colors use a dark palette.
        * Unspecified editor UI colors follow the theme. */
       syntax?: Record<string, string>;
     }) => EditorState;

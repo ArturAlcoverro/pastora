@@ -73,6 +73,10 @@ serde_json.workspace = true
 smallvec.workspace = true
 # HERDR: pure-Rust syntax engine (workspace uses regex-fancy, including Windows).
 syntect.workspace = true
+# HERDR: more languages than syntect's defaults (TypeScript and TSX among them).
+two-face.workspace = true
+# HERDR: the editor's language server client (src/lsp.rs).
+lsp-types.workspace = true
 smol.workspace = true
 # Only to find the files an SVG image references; GPUI's version, which renders it.
 usvg = { version = "0.46", default-features = false }

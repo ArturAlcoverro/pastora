@@ -54,5 +54,10 @@ pub(in crate::materialize) fn editor(
     frame.extend(children);
     let frame = with_hover(frame, &states);
     let frame = with_active_and_focus(frame, &states);
-    frame.child(Editor::new(&state)).into_any_element()
+    // HERDR: the language server's completion menu and popovers, drawn over the window.
+    let overlay = runtime.entities().editor_overlay(handle);
+    frame
+        .child(Editor::new(&state))
+        .children(overlay)
+        .into_any_element()
 }

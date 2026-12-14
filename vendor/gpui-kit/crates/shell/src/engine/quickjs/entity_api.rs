@@ -480,12 +480,24 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
                 )?;
                 let mut colors = std::collections::HashMap::new();
                 for (name, value) in &options.syntax {
-                    let color = crate::value::Bridged::Str(value.clone())
-                        .as_color()
-                        .map_err(|error| Exception::throw_type(&ctx, &error.to_string()))?;
-                    colors.insert(name.clone(), color);
+                    // HERDR: a color, and `italic` or `bold` after it if wanted.
+                    let style = crate::syntax::SyntaxStyle::parse(value)
+                        .map_err(|error| Exception::throw_type(&ctx, &error))?;
+                    colors.insert(name.clone(), style);
                 }
                 let style = gpui_base::input::InputEditorStyle {
+                    // HERDR: `text` is the color of what has no category; unset, the theme's.
+                    foreground: colors.get("text").map(|style| style.color).unwrap_or_default(),
+                    // HERDR: the language server's diagnostics, underlined in these colors.
+                    diagnostics: {
+                        let pick = |name: &str, rgb: u32| colors.get(name).map_or_else(|| gpui::rgb(rgb).into(), |style| style.color);
+                        gpui_base::input::DiagnosticColors {
+                            error: pick("diagnostic.error", 0xe06c75),
+                            warning: pick("diagnostic.warning", 0xe5c07b),
+                            info: pick("diagnostic.info", 0x61afef),
+                            hint: pick("diagnostic.hint", 0x7f848e),
+                        }
+                    },
                     highlight_styles: std::sync::Arc::new(crate::syntax::SyntaxStyles(colors)),
                     ..Default::default()
                 };
