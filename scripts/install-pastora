@@ -9,6 +9,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export HERDR_APP_DIR_NAME=pastora HERDR_APP_NAME=Pastora HERDR_APP_ICON=pastora-icon.png
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
+# rustup's cargo, for a shell that doesn't put it on PATH.
+[[ -d "$HOME/.cargo/bin" ]] && export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release
 
 app="$HOME/Applications/Pastora.app"
@@ -42,7 +44,13 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 PLIST
 # Finder does not inherit a login shell's PATH; hc must still be discoverable.
 /usr/libexec/PlistBuddy -c "Add :LSEnvironment:PATH string $HOME/.local/bin:/opt/homebrew/bin:$PATH" "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
+# A stable certificate keeps what macOS lets Pastora do (the Desktop folder, …) across
+# rebuilds: an ad hoc signature changes with every build and macOS forgets them.
+identity="${PASTORA_SIGN_IDENTITY:-Pastora Local}"
+if ! codesign --force --sign "$identity" "$app" 2>/dev/null; then
+    echo "No usable \"$identity\" certificate: signing ad hoc, so macOS may ask for its permissions again." >&2
+    codesign --force --sign - "$app"
+fi
 # The app only repairs a link to a bundle named Herdr.app, so this one is ours to make.
 ln -sfn "$app/Contents/MacOS/Pastora" "$HOME/.local/bin/pastora"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" || echo "Launch Services did not register it; opening it from Finder does."
