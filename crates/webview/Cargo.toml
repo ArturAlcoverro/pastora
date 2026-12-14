@@ -1,0 +1,21 @@
+[package]
+name = "pastora-webview"
+version = "0.0.0"
+description = "A native web page (WKWebView through wry) as a mod component"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+gpui-shell = { path = "../../vendor/gpui-kit/crates/shell" }
+gpui-base = { path = "../../vendor/gpui-kit/crates/base" }
+tracing = "0.1"
+wry = "0.57.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSAppearance", "NSEvent", "NSGraphics", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry"] }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ghostty-sys"]
+members = ["crates/ghostty-sys", "crates/webview"]
 exclude = ["vendor/gpui-kit", "vendor/gpui-pre", "vendor/gpui-pre-wgpu", "vendor/gpui-pre-apple", "vendor/gpui-pre-linux", "vendor/gpui-pre-macos", "vendor/gpui-pre-windows", "vendor/taffy", "vendor/quickjs-jit-runtime", "vendor/zed-xim", "vendor/xim-ctext"]
 resolver = "2"
 
@@ -21,6 +21,8 @@ gpui = { package = "gpui-pre", version = "=0.3.8", features = ["render-to-image"
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
 gpui-shell = { path = "vendor/gpui-kit/crates/shell" }
 gpui-base = { path = "vendor/gpui-kit/crates/base" }
+# Pastora: mod components of its own (a native web page).
+pastora-webview = { path = "crates/webview" }
 anyhow = "1"
 async-channel = "2"
 base64 = "0.22"

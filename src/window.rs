@@ -515,7 +515,7 @@ impl AppWindow {
     }
 
     fn with_file_events(core: Arc<Core>, requests: async_channel::Receiver<Request>, file_events: Option<crate::files::FileEvents>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let runtime = ShellRuntime::new(cx).map_err(|e| tracing::error!("script runtime failed, mods are off: {e:#}")).ok();
+        let runtime = ShellRuntime::new_with_components(cx, pastora_webview::components()).map_err(|e| tracing::error!("script runtime failed, mods are off: {e:#}")).ok();
         if let (Some(runtime), Some(events)) = (&runtime, &file_events) {
             runtime.set_source_revision_provider(events.revision_provider());
         }
@@ -4440,7 +4440,7 @@ impl AppWindow {
     /// dialogs and windows too (toasts close). Hidden copies start fresh when
     /// shown. Terminals, the core and the layout stay.
     fn restart_mods(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let fresh = match ShellRuntime::replace_default(cx) {
+        let fresh = match ShellRuntime::replace_default_with_components(cx, pastora_webview::components()) {
             Ok(fresh) => fresh,
             Err(e) => {
                 tracing::error!("could not start a new script runtime: {e:#}");
@@ -4839,7 +4839,6 @@ impl AppWindow {
         if resizable {
             let container = n.id.clone();
             let hit = HANDLE.max(width);
-            let tracks_drag_color = n.divider.as_ref().is_some_and(|d| d.hover.is_some() || d.active.is_some());
             let handle = div()
                 .absolute()
                 .when(row, |d| d.top_0().bottom_0().left(px((width - hit) / 2.0)).w(px(hit)).cursor_col_resize())
@@ -4849,9 +4848,8 @@ impl AppWindow {
                         && this.require_document(space.machine.as_deref()).is_err() { return; }
                     this.drag = Some(Drag { container: container.clone(), index, axis });
                     cx.stop_propagation();
-                    if tracks_drag_color {
-                        cx.notify();
-                    }
+                    // A render adds the listener that follows the drag (divider_drag_listener).
+                    cx.notify();
                 }));
             if let Some(key) = hover_key {
                 let epoch = self.divider_hover_epoch;
@@ -4875,6 +4873,32 @@ impl AppWindow {
             }
         }
         sep.into_any_element()
+    }
+
+    /// While a divider is dragged, follows the pointer over the whole window: `on_mouse_move`
+    /// only hears it where nothing above blocks the mouse, and a web page does.
+    fn divider_drag_listener(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        canvas(|_, _, _| {}, move |_, _, window, _| {
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let _ = this.update(cx, |this, cx| {
+                    if this.drag.is_none() {
+                        return;
+                    }
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.finish_divider_drag(window, cx);
+                        return;
+                    }
+                    this.drag_to(ev.position);
+                    cx.notify();
+                });
+            });
+        })
+        .absolute()
+        .size_0()
     }
 
     fn finish_divider_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5745,18 +5769,7 @@ impl Render for AppWindow {
                 }
             }))
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| this.pointer = ev.position))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                this.drag_window(ev, window);
-                if this.drag.is_none() {
-                    return;
-                }
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    this.finish_divider_drag(window, cx);
-                    return;
-                }
-                this.drag_to(ev.position);
-                cx.notify();
-            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| this.drag_window(ev, window)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 this.drag_from = None;
                 this.finish_divider_drag(window, cx);
@@ -5770,6 +5783,9 @@ impl Render for AppWindow {
             .children(win_tracker)
             .child(pane_drag)
             .child(crate::bench::frame_end())
+            // Pastora: native web pages follow the frame (hidden off screen, cut under overlays).
+            .child(pastora_webview::frame_end())
+            .when(self.drag.is_some(), |el| el.child(self.divider_drag_listener(cx)))
     }
 }
 
