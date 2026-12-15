@@ -5370,6 +5370,13 @@ impl Window {
         )
     }
 
+    /// HERDR: where the hitbox `id` is in the frame being drawn, from the bottom: a later one is
+    /// above it. `None` when `id` isn't in that frame. For native views over the window (web
+    /// pages), so that one drawn above another (a floating window's) is also above it natively.
+    pub fn hitbox_order(&self, id: HitboxId) -> Option<usize> {
+        self.next_frame.hitboxes.iter().position(|hitbox| hitbox.id == id)
+    }
+
     /// Set a hitbox which will act as a control area of the platform window.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

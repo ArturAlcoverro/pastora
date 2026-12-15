@@ -116,19 +116,31 @@ pub(crate) fn passes_to_page(gpui_view: &NSView, position: gpui::Point<Pixels>) 
     })
 }
 
-/// Runs each page of `window` through the frame's end (see the module's comment). Called by
-/// `crate::frame_end`, drawn last.
+/// Runs each page of `window` through the frame's end (see the module's comment), then stacks
+/// the shown ones natively in the order the frame drew them. Called by `crate::frame_end`, drawn
+/// last.
 pub(crate) fn frame_end(window: &mut Window, _cx: &mut App) {
     let id = window.window_handle().window_id();
+    let mut shown = Vec::new();
     PAGES.with(|pages| {
         pages.borrow_mut().retain(|page| {
             let Some(page) = page.upgrade() else { return false };
             if page.window == id {
                 page.end_frame(window);
+                if page.shown.get()
+                    && let Some(order) = page.hitbox.get().and_then(|hitbox| window.hitbox_order(hitbox))
+                {
+                    shown.push((order, page));
+                }
             }
             true
         })
     });
+    if shown.len() > 1 {
+        shown.sort_by_key(|(order, _)| *order);
+        let views: Vec<&wry::WebView> = shown.iter().map(|(_, page)| &page.webview).collect();
+        macos::stack_pages(&views);
+    }
 }
 
 pub struct WebView {

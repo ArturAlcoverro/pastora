@@ -34,6 +34,33 @@ pub(crate) fn place_below_gpui(webview: &wry::WebView) -> Option<Retained<NSView
     Some(gpui_view)
 }
 
+/// Puts the pages (bottom to top, the order GPUI draws them in) in that order among the window's
+/// views, all below GPUI's view: a page in a floating window must be above the one it floats
+/// over, whichever was made first. A page that moves keeps the keyboard if it had it.
+pub(crate) fn stack_pages(pages: &[&wry::WebView]) {
+    for pair in pages.windows(2) {
+        let (below, above) = (pair[0].webview(), pair[1].webview());
+        // SAFETY: on the main thread, where wry built the pages.
+        let Some(content) = (unsafe { above.superview() }) else { continue };
+        let subviews = content.subviews();
+        let index = |view: &NSView| subviews.iter().position(|v| std::ptr::eq(&*v, view));
+        let (Some(b), Some(a)) = (index(&below), index(&above)) else { continue };
+        if a > b {
+            continue;
+        }
+        let window = above.window();
+        let responder = window.as_ref().and_then(|w| w.firstResponder());
+        let had_keyboard = responder
+            .as_ref()
+            .and_then(|r| r.downcast_ref::<NSView>())
+            .is_some_and(|view| view.isDescendantOf(&above));
+        content.addSubview_positioned_relativeTo(&above, NSWindowOrderingMode::Above, Some(&below));
+        if had_keyboard && let (Some(window), Some(responder)) = (window, responder) {
+            window.makeFirstResponder(Some(&responder));
+        }
+    }
+}
+
 /// Gives GPUI's view class a `hitTest:` that passes the mouse to a page below it (see
 /// [`hit_test`]). GPUI's class doesn't implement one, so this adds the method to it and calls
 /// NSView's own.
