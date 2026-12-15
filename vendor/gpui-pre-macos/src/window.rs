@@ -2792,6 +2792,19 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                 return NO;
             }
 
+            // HERDR: a key equivalent offered while another view has the keyboard (a web page's,
+            // Pastora's WebView, sends back an arrow it didn't use, at the start or end of an input)
+            // isn't this view's text: its input context would type the key's private-use character.
+            if key_equivalent {
+                let first_responder: id = unsafe {
+                    let window: id = msg_send![this, window];
+                    msg_send![window, firstResponder]
+                };
+                if !std::ptr::eq(first_responder as *const Object, this as *const Object) {
+                    return NO;
+                }
+            }
+
             unsafe {
                 let input_context: id = msg_send![this, inputContext];
                 msg_send![input_context, handleEvent: native_event]

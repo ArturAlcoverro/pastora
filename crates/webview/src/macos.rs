@@ -10,7 +10,7 @@ use gpui_shell::gpui::{
 use objc2::{
     ClassType as _, MainThreadMarker,
     rc::Retained,
-    runtime::{AnyObject, Imp, Sel},
+    runtime::{AnyClass, AnyObject, Bool, Imp, Sel},
 };
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView, NSWindowOrderingMode};
 use objc2_foundation::{NSObjectProtocol as _, NSPoint};
@@ -132,14 +132,25 @@ pub(crate) fn watch_page(page: Rc<Page>, focus_handle: FocusHandle, window: &Win
     let cx = cx.to_async();
     // The buttons pressed on the page whose release GPUI has not received yet.
     let pressed = Cell::new(0u64);
+    // The last key WebKit took as a key equivalent (page_key_equivalent): one the page didn't
+    // use comes back (WebKit sends it to the app again), and goes no further.
+    let offered: std::cell::RefCell<Option<Retained<NSEvent>>> = std::cell::RefCell::new(None);
     let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit passes a valid event and runs local monitors on the main thread.
         let ns_event = unsafe { event.as_ref() };
         if ns_event.r#type() == NSEventType::KeyDown {
+            if offered.borrow().as_deref().is_some_and(|e| std::ptr::eq(e, ns_event)) {
+                offered.borrow_mut().take();
+                return std::ptr::null_mut();
+            }
             let mut cx = cx.clone();
             return if shortcut_to_gpui(&view, ns_event, |keystroke| {
                 handle.update(&mut cx, |_, window, cx| window.dispatch_keystroke(keystroke, cx)).unwrap_or(false)
-            }) {
+            }) || page_key_equivalent(&view, ns_event).then(|| {
+                // SAFETY: AppKit's event, valid here; retained, it outlives this call.
+                *offered.borrow_mut() = unsafe { Retained::retain(event.as_ptr()) };
+            }).is_some()
+            {
                 std::ptr::null_mut()
             } else {
                 event.as_ptr()
@@ -182,11 +193,7 @@ pub(crate) fn watch_page(page: Rc<Page>, focus_handle: FocusHandle, window: &Win
 /// Control (not Command: AppKit offers those to GPUI first), or a function key. `dispatch` runs
 /// it through GPUI's key bindings and says whether one took it; then the page doesn't get it.
 fn shortcut_to_gpui(page: &NSView, event: &NSEvent, dispatch: impl FnOnce(Keystroke) -> bool) -> bool {
-    let has_keyboard = page
-        .window()
-        .and_then(|window| window.firstResponder())
-        .is_some_and(|responder| responder.downcast_ref::<NSView>().is_some_and(|view| view.isDescendantOf(page)));
-    if !has_keyboard {
+    if !page_has_keyboard(page) {
         return false;
     }
     let flags = event.modifierFlags();
@@ -213,6 +220,35 @@ fn shortcut_to_gpui(page: &NSView, event: &NSEvent, dispatch: impl FnOnce(Keystr
         Ok(keystroke) => dispatch(keystroke),
         Err(_) => false,
     }
+}
+
+/// Whether the page has the keyboard (it, or a view inside it, is the first responder).
+fn page_has_keyboard(page: &NSView) -> bool {
+    page.window()
+        .and_then(|window| window.firstResponder())
+        .is_some_and(|responder| responder.downcast_ref::<NSView>().is_some_and(|view| view.isDescendantOf(page)))
+}
+
+/// A key without Command that AppKit offers as a key equivalent (the arrows, Home, End, Page
+/// Up/Down, forward Delete: the function keys), run through WKWebView's own
+/// `performKeyEquivalent:`, which is where WebKit takes them; true when it did, and then the
+/// event goes no further. Wry's page (a child page) answers NO to every key equivalent, so that
+/// the app's menu gets its shortcuts, and these keys then reached the page as text: an arrow
+/// typed a private-use character (U+F700…) into an input.
+fn page_key_equivalent(page: &NSView, event: &NSEvent) -> bool {
+    let flags = event.modifierFlags();
+    if !flags.contains(NSEventModifierFlags::Function) || flags.contains(NSEventModifierFlags::Command) {
+        return false;
+    }
+    if !page_has_keyboard(page) {
+        return false;
+    }
+    let Some(class) = AnyClass::get(c"WKWebView") else { return false };
+    let object: &AnyObject = page;
+    // SAFETY: the page is a WKWebView (wry's subclass of it), on the main thread, and
+    // `performKeyEquivalent:` takes an event and returns a BOOL.
+    let handled: Bool = unsafe { objc2::msg_send![super(object, class), performKeyEquivalent: event] };
+    handled.as_bool()
 }
 
 /// GPUI's name for a key from AppKit's `charactersIgnoringModifiers`.
